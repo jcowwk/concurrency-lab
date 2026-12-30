@@ -15,35 +15,6 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
 
-/*
- * ═══ 동시성 해결: 쿠폰 초과 발급 & 중복 발급 (STAR) ══════════════════════════════
- *
- *  S 상황  재고 100개 한정 선착순 쿠폰. 서로 다른 유저 300명이 "동시에" 발급 요청.
- *          + 같은 유저가 네트워크 재시도 등으로 동시에 여러 번 요청.
- *
- *  T 과제  · 초과 발급 0 (100개까지만, 101번째부터는 거부)
- *          · 같은 유저 중복 발급 0 (유저당 1장)
- *          · 재고 카운터 유실 0 (발급 이력 수 == issued_count)
- *
- *  A 조치  발급 "판정"(중복검사 → 재고차감 → 발급기록)을 Redis Lua 스크립트 하나로
- *          원자 실행한다(lua/coupon_issue.lua). Redis 는 명령을 단일 스레드로 돌리고
- *          스크립트가 통째로 원자 실행되므로, 락도 재시도도 없이 check-and-decrement 성립.
- *          DB 는 판정 결과를 뒤따라 기록하는 사본(CouponIssueProcessor).
- *          (coupon_id, user_id) 유니크 제약은 Redis-DB 불일치 대비 최종 방어선으로 유지.
- *
- *  R 결과  (재현 테스트 CouponConcurrencyTest, 로컬/상대비교)
- *          ┌───────────────┬───────── 전(naive) ─────────┬──── 후(Redis Lua) ────┐
- *          │ 초과 발급     │ 300건 발급(+200%), 거부 0    │ 100건 발급, 200건 거부 │
- *          │ 중복 발급     │ 유저당 9~10건               │ 1건                   │
- *          │ 재고 카운터   │ 34 (266 유실)              │ 100 (이력 수와 일치)   │
- *          │ 300건 처리시간│ —                          │ 0.37~0.65s            │
- *          └───────────────┴────────────────────────────┴───────────────────────┘
- *          비교 브랜치: 낙관적 락 1.16~1.25s / 비관적 락 0.72~0.89s / 원자 UPDATE 0.49~0.58s
- *
- *  주의점  · 재시도(낙관적 락)가 아니라 "보상"이 필요 → 트랜잭션 경계 밖(이 클래스)에서
- *            DB 예외를 받아 Redis 를 되돌린다. 그래서 issue() 에는 @Transactional 없음.
- * ══════════════════════════════════════════════════════════════════════════════
- */
 @Service
 @RequiredArgsConstructor
 public class CouponIssueService {
@@ -126,24 +97,6 @@ public class CouponIssueService {
         }
     }
 
-    /**
-     * ─── Redis 장애 복구: DB 이력으로 Redis 상태 재구축 (STAR) ────────────────
-     *  S Redis 데이터 유실(재시작+AOF 갭 / eviction / 빈 복제본으로 failover) →
-     *    coupon:stock, coupon:issued 가 사라짐. 이 상태에서 발급하면 Lua 가 -2(쿠폰 없음)
-     *    을 반환해 전부 거부된다(fail-safe: 초과·유령 발급은 안 생김).
-     *  T 서비스를 다시 정상화. 이미 발급받은 유저는 계속 중복 거부, 남은 재고는 정확히.
-     *  A DB 는 발급 이력(coupon_issue) 전체를 갖고 있으므로 그걸로 Redis 를 되살린다.
-     *       coupon:issued:{id} = coupon_issue 의 user_id 전체
-     *       coupon:stock:{id}  = total_quantity - 발급 이력 수
-     *    발급집합을 먼저 채우고 재고를 마지막에 SET 한다. 순서가 반대면 "재고는 보이는데
-     *    발급집합이 빈" 창이 생겨 Lua 중복검사가 잠깐 뚫린다(그래도 DB 유니크 제약이 막지만
-     *    창을 줄이는 게 낫다).
-     *  R 재구축 후 발급 재개 시 중복 0 / 초과 0 (재현: CouponRedisRecoveryTest).
-     *
-     *  전제  발급이 잠잠할 때(점검/복구 시점) 실행. 트래픽 중 실행하면 "DB 카운트 읽기 ~
-     *        stock SET" 사이 커밋된 발급만큼 재고가 몇 개 어긋날 수 있다(중복은 유니크 제약이 방어).
-     * ────────────────────────────────────────────────────────────────────────
-     */
     public void rebuildRedisState(Long couponId) {
         Coupon coupon = couponRepository.findById(couponId)
                 .orElseThrow(() -> new IllegalArgumentException("존재하지 않는 쿠폰: " + couponId));
