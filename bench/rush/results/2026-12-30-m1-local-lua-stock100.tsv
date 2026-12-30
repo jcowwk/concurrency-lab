@@ -1,0 +1,2 @@
+branch	vus	rep	req_s	p50_ms	p95_ms	p99_ms	max_ms	ok200	rej409	err5xx	db_calls	db_calls_per_req	issued_count	issue_rows
+lua	100	1	9544.8	8.7	26.4	39.3	368.4	100	286605	0	201	0.0	100	100
